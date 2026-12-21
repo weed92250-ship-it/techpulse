@@ -2,6 +2,10 @@ import html
 import json
 import os
 import re
+import socket
+import time
+from collections import Counter, defaultdict
+from urllib.parse import urlsplit
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -83,25 +87,187 @@ API_HEADERS = {
 def unsplash_url(photo_id):
     return "https://images.unsplash.com/" + photo_id + UNSPLASH_PARAMS
 
-def is_live_image(url):
+
+HTTP_TIMEOUT = 8
+API_TIMEOUT = 12
+SUPPORTED_MIME_TYPES = {"image/jpeg", "image/png", "image/webp", "image/avif", "image/gif"}
+FAILED_URLS = set()
+FAILED_DOMAINS = set()
+DOMAIN_FAILURES = defaultdict(int)
+DROP_COUNTS = Counter()
+SOURCE_COUNTS = Counter()
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 TechPulseImageRepair/1.0"
+    ),
+    "Accept": "image/avif,image/webp,image/apng,image/*;q=0.9,*/*;q=0.8",
+}
+API_HEADERS = {
+    "User-Agent": "TechPulseImageRepair/1.1 (https://techpulseon.site)",
+    "Accept": "application/json",
+}
+
+
+def _domain(url):
+    return (urlsplit(url).hostname or "").lower()
+
+
+def _failure_reason(status=None, error=None):
+    if status in (403, 404, 429, 503):
+        return str(status)
+    if status is not None:
+        return f"HTTP {status}"
+    if isinstance(error, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(error, urllib.error.URLError):
+        return "timeout" if isinstance(error.reason, (TimeoutError, socket.timeout)) else "connection"
+    return "connection"
+
+
+def _remember_failed_url(url, reason):
+    FAILED_URLS.add(url)
+    host = _domain(url)
+    if host:
+        DOMAIN_FAILURES[host] += 1
+        if reason in ("429", "503") or DOMAIN_FAILURES[host] >= 3:
+            FAILED_DOMAINS.add(host)
+
+
+def _mime_supported(content_type):
+    return (content_type or "").lower().split(";", 1)[0].strip() in SUPPORTED_MIME_TYPES
+
+
+def _is_image_signature(data):
+    if not data:
+        return False
+    return (
+        data.startswith(b"\xff\xd8\xff")
+        or data.startswith(b"\x89PNG\r\n\x1a\n")
+        or data.startswith((b"GIF87a", b"GIF89a"))
+        or (data.startswith(b"RIFF") and data[8:12] == b"WEBP")
+        or (len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (b"avif", b"avis"))
+    )
+
+
+def _request_image(url, method):
+    headers = dict(HEADERS)
+    if method == "GET":
+        headers["Range"] = "bytes=0-2048"
+    request = urllib.request.Request(url, headers=headers, method=method)
     try:
-        request = urllib.request.Request(url, headers=HEADERS)
-        with urllib.request.urlopen(request, timeout=15) as response:
-            mime = response.headers.get("Content-Type", "").lower().split(";")[0]
-            return response.status == 200 and mime in ("image/jpeg", "image/webp")
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
+            status = getattr(response, "status", 200)
+            mime = response.headers.get("Content-Type", "")
+            prefix = response.read(2049) if method == "GET" else b""
+            return status, mime, prefix, None
+    except urllib.error.HTTPError as exc:
+        return exc.code, (exc.headers or {}).get("Content-Type", ""), b"", exc
+    except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+        return None, "", b"", exc
     except Exception as exc:
-        print(f"Непотвърдена снимка {url}: {exc}")
+        return None, "", b"", exc
+
+
+def is_live_image(url, provider="image"):
+    """HEAD first, then a small ranged GET for 403/405/timeouts."""
+    if not isinstance(url, str) or not url.startswith("https://"):
+        DROP_COUNTS["invalid_url"] += 1
+        return False
+    if url in FAILED_URLS:
+        DROP_COUNTS["cached_url"] += 1
+        return False
+    host = _domain(url)
+    if host in FAILED_DOMAINS:
+        DROP_COUNTS["cached_domain"] += 1
         return False
 
-def api_json(url):
-    request = urllib.request.Request(url, headers=API_HEADERS)
-    with urllib.request.urlopen(request, timeout=25) as response:
-        if response.status != 200:
-            return {}
-        return json.loads(response.read().decode("utf-8"))
+    status, mime, _prefix, error = _request_image(url, "HEAD")
+    if status == 200 and _mime_supported(mime):
+        return True
 
-def recent_image_urls(history):
-    return {x.get("img") for x in history if isinstance(x, dict) and x.get("img")}
+    fallback_to_get = (
+        status in (403, 405, 501, 503)
+        or status is None
+        or (status == 200 and not _mime_supported(mime))
+    )
+    if not fallback_to_get:
+        reason = _failure_reason(status, error)
+        DROP_COUNTS[reason] += 1
+        _remember_failed_url(url, reason)
+        return False
+
+    get_status, _get_mime, prefix, get_error = _request_image(url, "GET")
+    if get_status in (200, 206) and _is_image_signature(prefix):
+        return True
+
+    reason = _failure_reason(get_status, get_error)
+    if get_status in (200, 206):
+        reason = "invalid_image"
+    DROP_COUNTS[reason] += 1
+    _remember_failed_url(url, reason)
+    print(f"Невалиден {provider} кадър ({reason}): {url}")
+    return False
+
+
+def api_json(url, source="api", retries=1):
+    """Retry Wikimedia Commons 429/503 with short exponential backoff."""
+    host = _domain(url)
+    if host in FAILED_DOMAINS:
+        DROP_COUNTS["cached_domain"] += 1
+        return {}
+
+    for attempt in range(max(1, retries)):
+        request = urllib.request.Request(url, headers=API_HEADERS)
+        try:
+            with urllib.request.urlopen(request, timeout=API_TIMEOUT) as response:
+                if getattr(response, "status", 200) != 200:
+                    return {}
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            reason = str(exc.code) if exc.code in (403, 404, 429, 503) else f"HTTP {exc.code}"
+            if source == "wikimedia" and exc.code in (429, 503) and attempt + 1 < retries:
+                retry_after = (exc.headers or {}).get("Retry-After", "")
+                try:
+                    delay = min(max(float(retry_after), 0.5), 3.0)
+                except (TypeError, ValueError):
+                    delay = min(0.75 * (2 ** attempt), 3.0)
+                print(
+                    f"Wikimedia Commons върна {exc.code}. "
+                    f"Повторен опит {attempt + 2}/{retries} след {delay:.1f} сек."
+                )
+                time.sleep(delay)
+                continue
+            DROP_COUNTS[reason] += 1
+            if source == "wikimedia" and exc.code in (403, 429, 503):
+                FAILED_DOMAINS.add(host)
+            print(f"{source} API грешка ({reason}): {url}")
+            return {}
+        except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+            reason = _failure_reason(error=exc)
+            DROP_COUNTS[reason] += 1
+            if source == "wikimedia":
+                DOMAIN_FAILURES[host] += 1
+                if DOMAIN_FAILURES[host] >= 2:
+                    FAILED_DOMAINS.add(host)
+            print(f"{source} API грешка ({reason}): {exc}")
+            return {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            DROP_COUNTS["invalid_json"] += 1
+            print(f"{source} API върна невалиден JSON: {exc}")
+            return {}
+    return {}
+
+
+def recent_image_urls(items):
+    """Return URLs only from the supplied repair window, not the full history."""
+    return {
+        item.get("img")
+        for item in items
+        if isinstance(item, dict) and isinstance(item.get("img"), str) and item.get("img")
+    }
+
 
 def pixabay_candidates(query):
     key = os.environ.get("PIXABAY_API_KEY", "").strip()
@@ -111,56 +277,77 @@ def pixabay_candidates(query):
         "key": key, "q": query, "image_type": "photo", "orientation": "horizontal",
         "safesearch": "true", "per_page": 50,
     })
-    try:
-        data = api_json(endpoint)
-    except Exception as exc:
-        print(f"Pixabay API грешка: {exc}")
-        return []
-    return [
+    data = api_json(endpoint, source="Pixabay")
+    hits = data.get("hits", []) if isinstance(data, dict) else []
+    candidates = [
         hit.get("largeImageURL") or hit.get("webformatURL")
-        for hit in data.get("hits", [])
+        for hit in hits
         if hit.get("imageWidth", 0) >= 800 and hit.get("imageWidth", 0) > hit.get("imageHeight", 0)
     ]
+    SOURCE_COUNTS["pixabay_api"] += len(candidates)
+    return [url for url in candidates if isinstance(url, str)]
+
 
 def download_pixabay(url, slug):
     IMAGE_DIR.mkdir(parents=True, exist_ok=True)
-    path = IMAGE_DIR / (slug + ".jpg")
+    safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", slug).strip(".-") or "article"
+    path = IMAGE_DIR / (safe_slug + ".jpg")
+    temp_path = path.with_suffix(".jpg.part")
     request = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(request, timeout=25) as response:
-        mime = response.headers.get("Content-Type", "").lower()
-        data = response.read()
-        if response.status != 200 or not mime.startswith("image/") or not data:
-            raise RuntimeError("Pixabay файлът не е валидно изображение.")
-    path.write_bytes(data)
-    return "/" + path.as_posix()
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            status = getattr(response, "status", 200)
+            mime = response.headers.get("Content-Type", "")
+            data = response.read()
+        if status != 200 or not _mime_supported(mime) or not _is_image_signature(data[:32]):
+            reason = _failure_reason(status=status) if status != 200 else "invalid_image"
+            DROP_COUNTS[reason] += 1
+            _remember_failed_url(url, reason)
+            raise RuntimeError(f"Pixabay файлът не е валидно изображение ({reason}).")
+        temp_path.write_bytes(data)
+        temp_path.replace(path)
+    except urllib.error.HTTPError as exc:
+        reason = _failure_reason(status=exc.code)
+        DROP_COUNTS[reason] += 1
+        _remember_failed_url(url, reason)
+        raise
+    except (urllib.error.URLError, TimeoutError, socket.timeout) as exc:
+        reason = _failure_reason(error=exc)
+        DROP_COUNTS[reason] += 1
+        _remember_failed_url(url, reason)
+        raise
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+    return "/" + path.relative_to(ROOT).as_posix()
 
-def commons_candidates(query, used, limit=50):
-    params = {
+
+def commons_candidates(query, limit=50):
+    endpoint = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode({
         "action": "query", "generator": "search", "gsrsearch": query,
         "gsrnamespace": 6, "gsrlimit": 50, "prop": "imageinfo",
         "iiprop": "url|size|mime", "iiurlwidth": 1200, "format": "json",
-    }
-    endpoint = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
-    try:
-        data = api_json(endpoint)
-    except Exception as exc:
-        print(f"Wikimedia Commons API грешка за '{query}': {exc}")
-        return []
-    pages = sorted(data.get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 999999))
-    found = []
+    })
+    data = api_json(endpoint, source="wikimedia", retries=3)
+    pages = sorted(
+        data.get("query", {}).get("pages", {}).values(),
+        key=lambda page: page.get("index", 999999),
+    )
+    found, seen = [], set()
     for page in pages:
         info = (page.get("imageinfo") or [{}])[0]
         mime = info.get("mime", "").lower()
         width, height = info.get("width", 0), info.get("height", 0)
         url = info.get("thumburl") or info.get("url")
-        if mime not in ("image/jpeg", "image/webp") or width < 800 or width <= height:
+        if mime not in SUPPORTED_MIME_TYPES or width < 800 or width <= height:
             continue
-        if not isinstance(url, str) or not url.startswith("https://") or url in used:
+        if not isinstance(url, str) or not url.startswith("https://") or url in seen:
             continue
-        if url not in {item["url"] for item in found}:
-            found.append({"url": url, "mime": mime, "width": width, "height": height})
+        seen.add(url)
+        found.append({"url": url, "mime": mime, "width": width, "height": height})
         if len(found) >= limit:
             break
+    SOURCE_COUNTS["wikimedia"] += len(found)
     return found
 
 def replace_meta(content, name, url, prop=False):
@@ -171,41 +358,173 @@ def replace_meta(content, name, url, prop=False):
         return re.sub(pattern, tag, content, count=1, flags=re.I)
     return re.sub(r"</head>", tag + "</head>", content, count=1, flags=re.I)
 
+
+def local_path_from_url(url):
+    if not isinstance(url, str) or not url.startswith("/"):
+        return None
+    relative = url.split("?", 1)[0].split("#", 1)[0].lstrip("/")
+    candidate = (ROOT / relative).resolve()
+    try:
+        candidate.relative_to(ROOT.resolve())
+    except ValueError:
+        return None
+    return candidate
+
+
+def is_valid_local_image(path):
+    try:
+        if not path.is_file() or path.stat().st_size < 16:
+            return False
+        with path.open("rb") as image_file:
+            return _is_image_signature(image_file.read(32))
+    except OSError:
+        return False
+
+
+def local_image_candidates():
+    if not IMAGE_DIR.exists():
+        return []
+    candidates = []
+    for path in sorted(IMAGE_DIR.rglob("*")):
+        if path.is_file() and is_valid_local_image(path):
+            candidates.append("/" + path.relative_to(ROOT).as_posix())
+    SOURCE_COUNTS["pixabay_local"] += len(candidates)
+    return candidates
+
+
+def _article_slug(item, index):
+    return Path(item.get("url", "")).stem or f"article-{index + 1}"
+
+
+def _source_for_url(url, fallback=""):
+    if url.startswith("/images/articles/"):
+        return "pixabay_local"
+    if "wikimedia" in url or "wikipedia" in url:
+        return "wikimedia_commons"
+    if "images.unsplash.com" in url:
+        return "unsplash_fallback"
+    return fallback or "existing_validated"
+
+
+def _assign_next(pending, assignments, used, url, source):
+    while pending and pending[0] in assignments:
+        pending.pop(0)
+    if not pending:
+        return False
+    if url in used:
+        DROP_COUNTS["duplicate"] += 1
+        return False
+    index = pending.pop(0)
+    assignments[index] = (url, source)
+    used.add(url)
+    return True
+
+
+def _report(recent, assignments):
+    print("\nОбобщение на кандидатите за изображения:")
+    print(
+        "  Pixabay (локално): "
+        f"{SOURCE_COUNTS['pixabay_local']} налични файла + "
+        f"{SOURCE_COUNTS['pixabay_api']} кандидата от API"
+    )
+    print(f"  Wikimedia Commons: {SOURCE_COUNTS['wikimedia']} кандидата")
+    print(f"  Unsplash каталог: {SOURCE_COUNTS['unsplash_catalog']} кандидата")
+    other = sum(
+        value for key, value in DROP_COUNTS.items()
+        if key not in {"403", "404", "429", "duplicate", "timeout"}
+    )
+    print(
+        "Отпаднали кандидати: "
+        f"403={DROP_COUNTS['403']}, 404={DROP_COUNTS['404']}, "
+        f"429={DROP_COUNTS['429']}, дубликати={DROP_COUNTS['duplicate']}, "
+        f"таймаути={DROP_COUNTS['timeout']}, други={other}"
+    )
+    print(f"Запазени или избрани уникални изображения: {len(assignments)}/{len(recent)}")
+    missing = [index for index in range(len(recent)) if index not in assignments]
+    if missing:
+        print("\nНяма намерен уникален кадър за следните статии. Техните текущи изображения остават непроменени:")
+        for index in missing:
+            item = recent[index]
+            print(f"  - {item.get('title', '(без заглавие)')} | {item.get('url', '(без URL)')}")
+    return missing
+
+
 def main():
     history = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+    if not isinstance(history, list):
+        raise RuntimeError("public/articles.json трябва да съдържа JSON списък от статии.")
     recent = history[:30]
-    used = recent_image_urls(history)
-    chosen = []
+    if not recent:
+        print("Няма статии за ремонт.")
+        return
 
-    # Pixabay is preferred only when its API key is configured. The selected
-    # remote image is downloaded locally as public/images/articles/<slug>.jpg.
-    for item in recent:
-        slug = Path(item["url"]).stem
-        if os.environ.get("PIXABAY_API_KEY", "").strip():
-            for candidate in pixabay_candidates(item.get("image_query") or item.get("title", "technology")):
-                try:
-                    local_url = download_pixabay(candidate, slug)
-                    if local_url not in used and local_url not in chosen:
-                        chosen.append(local_url)
-                        break
-                except Exception as exc:
-                    print(f"Pixabay изтеглянето пропуснато за {slug}: {exc}")
-        if len(chosen) == len(recent):
+    # Incremental mode: preserve valid unique images inside this 30-item window.
+    # Older articles do not reserve image URLs for this repair run.
+    assignments, used, pending = {}, set(), []
+    for index, item in enumerate(recent):
+        current_url = item.get("img") if isinstance(item, dict) else None
+        if isinstance(current_url, str) and current_url:
+            local_path = local_path_from_url(current_url)
+            if local_path is not None:
+                if current_url not in used and is_valid_local_image(local_path):
+                    assignments[index] = (current_url, item.get("image_source") or "pixabay_local")
+                    used.add(current_url)
+                    continue
+                if current_url in used:
+                    DROP_COUNTS["duplicate"] += 1
+            elif current_url.startswith("https://"):
+                if current_url in used:
+                    DROP_COUNTS["duplicate"] += 1
+                elif is_live_image(current_url, provider="existing"):
+                    assignments[index] = (
+                        current_url,
+                        item.get("image_source") or _source_for_url(current_url),
+                    )
+                    used.add(current_url)
+                    continue
+        pending.append(index)
+
+    # Reuse previously downloaded local files before making more network calls.
+    for local_url in local_image_candidates():
+        if not pending:
             break
+        _assign_next(pending, assignments, used, local_url, "pixabay_local")
 
-    # Fill remaining slots from the clean, unique Unsplash catalog.
-    if len(chosen) < len(recent):
-        catalog = list(dict.fromkeys(unsplash_url(photo_id) for photo_id in UNSPLASH_IDS))
-        for url in catalog:
-            if url in used or url in chosen:
-                continue
-            if is_live_image(url):
-                chosen.append(url)
-                if len(chosen) == len(recent):
-                    break
+    if pending and os.environ.get("PIXABAY_API_KEY", "").strip():
+        for index in list(pending):
+            item = recent[index]
+            query = item.get("image_query") or item.get("title", "technology")
+            for candidate in pixabay_candidates(query):
+                if candidate in used:
+                    DROP_COUNTS["duplicate"] += 1
+                    continue
+                if not is_live_image(candidate, provider="Pixabay"):
+                    continue
+                try:
+                    local_url = download_pixabay(candidate, _article_slug(item, index))
+                except Exception as exc:
+                    print(f"Pixabay изтеглянето е пропуснато за {_article_slug(item, index)}: {exc}")
+                    continue
+                if local_url in used:
+                    DROP_COUNTS["duplicate"] += 1
+                    continue
+                assignments[index] = (local_url, "pixabay_local")
+                used.add(local_url)
+                pending.remove(index)
+                break
 
-    # Wikimedia Commons is the final provider fallback, with strict photo filters.
-    if len(chosen) < len(recent):
+    catalog = list(dict.fromkeys(unsplash_url(photo_id) for photo_id in UNSPLASH_IDS))
+    SOURCE_COUNTS["unsplash_catalog"] = len(catalog)
+    for url in catalog:
+        if not pending:
+            break
+        if url in used:
+            DROP_COUNTS["duplicate"] += 1
+            continue
+        if is_live_image(url, provider="Unsplash"):
+            _assign_next(pending, assignments, used, url, "unsplash_fallback")
+
+    if pending:
         commons_queries = [
             "technology laboratory computer science",
             "semiconductor microchip electronics",
@@ -214,83 +533,111 @@ def main():
             "quantum computing laboratory",
         ]
         for query in commons_queries:
-            for hit in commons_candidates(query, used | set(chosen), limit=50):
-                if is_live_image(hit["url"]):
-                    chosen.append(hit["url"])
-                    if len(chosen) == len(recent):
-                        break
-            if len(chosen) == len(recent):
+            if not pending or "commons.wikimedia.org" in FAILED_DOMAINS:
                 break
+            for hit in commons_candidates(query, limit=50):
+                if not pending:
+                    break
+                url = hit["url"]
+                if url in used:
+                    DROP_COUNTS["duplicate"] += 1
+                    continue
+                if is_live_image(url, provider="Wikimedia Commons"):
+                    _assign_next(pending, assignments, used, url, "wikimedia_commons")
 
-    if len(chosen) < len(recent):
-        raise RuntimeError(
-            f"Намерени са само {len(chosen)} проверени уникални снимки за {len(recent)} статии. "
-            "Не записвам частичен ремонт."
-        )
+    missing = _report(recent, assignments)
 
+    # Check every target HTML file before writing any file.
     updates = {}
-    for item, url in zip(recent, chosen):
-        item["img"] = url
-        item["image_source"] = (
-            "pixabay_local" if url.startswith("/images/articles/")
-            else "wikimedia_commons" if "wikimedia" in url or "wikipedia" in url
-            else "unsplash_fallback"
-        )
-        updates[item["url"]] = url
+    for index, (url, _source) in assignments.items():
+        article_url = recent[index].get("url", "")
+        article_path = ARTICLES_DIR / Path(article_url).name
+        if not article_path.is_file():
+            raise FileNotFoundError(f"Липсва HTML файлът за {article_url}: {article_path}")
+        updates[article_url] = url
+
+    for index, (url, source) in assignments.items():
+        recent[index]["img"] = url
+        recent[index]["image_source"] = source
 
     for article_url, url in updates.items():
         article_path = ARTICLES_DIR / Path(article_url).name
-        if not article_path.exists():
-            raise FileNotFoundError(f"Липсва HTML файлът за {article_url}")
         content = article_path.read_text(encoding="utf-8")
         content = replace_meta(content, "og:image", url, prop=True)
         content = replace_meta(content, "twitter:image", url)
         img_pattern = r'(<img\b[^>]*?\bsrc=["\'])[^"\']+((?:["\']))'
         content, count = re.subn(
-            img_pattern, lambda m: m.group(1) + url + m.group(2),
+            img_pattern, lambda match: match.group(1) + url + match.group(2),
             content, count=1, flags=re.I
         )
         if not count:
             raise RuntimeError(f"Не е намерен основен img елемент в {article_path}")
         article_path.write_text(content, encoding="utf-8")
 
-    page = INDEX_FILE.read_text(encoding="utf-8")
-    def update_card(match):
-        block = match.group(0)
-        for article_url, url in updates.items():
-            if article_url in block:
-                return re.sub(
-                    r'(<img\b[^>]*?\bsrc=["\'])[^"\']+((?:["\']))',
-                    lambda m: m.group(1) + url + m.group(2),
-                    block, count=1, flags=re.I
-                )
-        return block
-    page = re.sub(r"<article\b[\s\S]*?</article>", update_card, page, flags=re.I)
-    if recent:
-        page = replace_meta(page, "og:image", recent[0]["img"], prop=True)
-    INDEX_FILE.write_text(page, encoding="utf-8")
+    if updates:
+        page = INDEX_FILE.read_text(encoding="utf-8")
 
-    page = LIST_FILE.read_text(encoding="utf-8")
-    for item in recent:
-        article_url, url = item["url"], item["img"]
-        href = re.escape(article_url)
-        pattern = re.compile(rf'(<a\b[^>]*\bhref=["\']{href}["\'][^>]*>)', re.I)
-        thumb = (
-            f'<img class="article-thumb" loading="lazy" width="320" height="180" '
-            f'src="{html.escape(url, quote=True)}" '
-            f'alt="{html.escape(item.get("title", "TechPulse"), quote=True)}">'
-        )
-        if pattern.search(page):
-            page = pattern.sub(lambda m: m.group(1) + thumb, page, count=1)
-    if ".article-thumb" not in page:
-        page = page.replace(
-            "</style>",
-            ".article-thumb{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:6px;margin:0 0 12px}</style>",
-            1
-        )
-    LIST_FILE.write_text(page, encoding="utf-8")
+        def update_card(match):
+            block = match.group(0)
+            for article_url, url in updates.items():
+                if article_url in block:
+                    return re.sub(
+                        r'(<img\b[^>]*?\bsrc=["\'])[^"\']+((?:["\']))',
+                        lambda image_match: image_match.group(1) + url + image_match.group(2),
+                        block, count=1, flags=re.I
+                    )
+            return block
+
+        page = re.sub(r"<article\b[\s\S]*?</article>", update_card, page, flags=re.I)
+        if 0 in assignments:
+            page = replace_meta(page, "og:image", recent[0]["img"], prop=True)
+        INDEX_FILE.write_text(page, encoding="utf-8")
+
+        page = LIST_FILE.read_text(encoding="utf-8")
+        for index, item in enumerate(recent):
+            if index not in assignments:
+                continue
+            article_url, url = item["url"], item["img"]
+            href = re.escape(article_url)
+            pattern = re.compile(
+                rf'(<a\b[^>]*\bhref=["\']{href}["\'][^>]*>)([\s\S]*?)(</a>)', re.I
+            )
+            thumb = (
+                f'<img class="article-thumb" loading="lazy" width="320" height="180" '
+                f'src="{html.escape(url, quote=True)}" '
+                f'alt="{html.escape(item.get("title", "TechPulse"), quote=True)}">'
+            )
+            if pattern.search(page):
+                def update_thumb(match):
+                    inner = match.group(2)
+                    existing = re.compile(
+                        r'<img\b(?=[^>]*\bclass=["\'][^"\']*\barticle-thumb\b)[^>]*>', re.I
+                    )
+                    if existing.search(inner):
+                        inner = existing.sub(thumb, inner, count=1)
+                    else:
+                        inner = thumb + inner
+                    return match.group(1) + inner + match.group(3)
+                page = pattern.sub(update_thumb, page, count=1)
+
+        if ".article-thumb" not in page:
+            page = page.replace(
+                "</style>",
+                ".article-thumb{display:block;width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:6px;margin:0 0 12px}</style>",
+                1
+            )
+        LIST_FILE.write_text(page, encoding="utf-8")
+
     HISTORY_FILE.write_text(json.dumps(history, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"Обновени са снимките на {len(recent)} статии, HTML метаданните, началната страница и архивът.")
-
+    if missing:
+        print(
+            f"Инкременталният ремонт приключи: обработени са {len(updates)} статии; "
+            f"{len(missing)} остават за следващ опит."
+        )
+    else:
+        print(
+            f"Ремонтът приключи успешно: проверени са {len(recent)} уникални снимки, "
+            "HTML метаданните, началната страница и архивът са синхронизирани."
+        )
 if __name__ == "__main__":
     main()
