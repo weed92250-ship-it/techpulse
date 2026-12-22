@@ -547,14 +547,17 @@ COMMONS_HEADERS = {
 }
 
 def _image_url(photo_id):
-    return f"https://images.unsplash.com/{photo_id}?auto=format&fit=crop&w=1200&h=675&q=82"
+    return f"https://images.unsplash.com/{photo_id}?fm=jpg&fit=crop&w=1200&h=675&q=82"
 
 def _http_image_ok(url):
     try:
         req = urllib.request.Request(url, headers=IMAGE_HEADERS)
         with urllib.request.urlopen(req, timeout=15) as response:
             mime = response.headers.get("Content-Type", "").lower().split(";")[0]
-            return response.status == 200 and mime in ("image/jpeg", "image/webp")
+            if response.status != 200 or mime not in ("image/jpeg", "image/webp", "image/avif"):
+                print(f"Неподдържан формат на снимката {url}: HTTP {response.status}, MIME={mime or 'липсва'}")
+                return False
+            return True
     except Exception as error:
         print(f"Непотвърдена снимка {url}: {error}")
         return False
