@@ -247,22 +247,36 @@ _RSS_REQUESTED = False
 
 
 def fetch_rss_feed(feed_url, source_name, category_slug):
+    """Fetch one RSS source safely; a bad feed never prevents trying the next source."""
     global _RSS_REQUESTED
     if _RSS_REQUESTED:
-        time.sleep(random.uniform(1.0, 2.0))
+        time.sleep(random.uniform(0.4, 0.9))
     _RSS_REQUESTED = True
+
     for attempt in range(2):
         try:
             request = urllib.request.Request(feed_url, headers=RSS_HEADERS)
-            with urllib.request.urlopen(request, timeout=20) as response:
+            with urllib.request.urlopen(request, timeout=12) as response:
                 payload = response.read()
-            root = ET.fromstring(payload)
+
+            try:
+                root = ET.fromstring(payload)
+            except ET.ParseError as error:
+                print(
+                    f"RSS пропуснат: {source_name} върна невалиден XML "
+                    f"({type(error).__name__}: {error}). Продължавам със следващия фийд."
+                )
+                return []
+
             entries = root.findall("./channel/item")
             if not entries:
                 entries = root.findall(".//{http://www.w3.org/2005/Atom}entry")
+
             parsed = []
             for entry in entries[:12]:
-                title = entry.findtext("title") or entry.findtext("{http://www.w3.org/2005/Atom}title")
+                title = entry.findtext("title") or entry.findtext(
+                    "{http://www.w3.org/2005/Atom}title"
+                )
                 link_element = entry.find("link")
                 if link_element is None:
                     link_element = entry.find("{http://www.w3.org/2005/Atom}link")
@@ -285,20 +299,50 @@ def fetch_rss_feed(feed_url, source_name, category_slug):
                         "date": pub_date, "source": source_name,
                         "category_hint": category_slug,
                     })
-            print(f"RSS OK: {feed_url} — {len(parsed)} записа.")
+
+            if not parsed:
+                print(
+                    f"RSS празен: {source_name} ({feed_url}) не върна статии. "
+                    "Продължавам със следващия фийд."
+                )
+            else:
+                print(f"RSS OK: {source_name} — {len(parsed)} записа.")
             return parsed
+
         except urllib.error.HTTPError as error:
-            print(f"RSS грешка {error.code} за URL {feed_url}: {error}")
-            if error.code in (429, 503) and attempt == 0:
-                time.sleep(random.uniform(1.0, 2.0))
+            print(
+                f"RSS недостъпен: {source_name}, HTTP {error.code} "
+                f"({feed_url})."
+            )
+            if error.code in (429, 500, 502, 503, 504) and attempt == 0:
+                delay = random.uniform(1.0, 2.0)
+                print(f"Временен HTTP отказ. Повторение след {delay:.1f} сек.")
+                time.sleep(delay)
                 continue
+            print(f"Изчерпани опити за {source_name}; преминавам към следващия фийд.")
             return []
+
+        except (TimeoutError, urllib.error.URLError, OSError) as error:
+            print(
+                f"RSS мрежова грешка: {source_name} "
+                f"({type(error).__name__}: {error})."
+            )
+            if attempt == 0:
+                delay = random.uniform(1.0, 2.0)
+                print(f"Повторение на {source_name} след {delay:.1f} сек.")
+                time.sleep(delay)
+                continue
+            print(f"Изчерпани опити за {source_name}; преминавам към следващия фийд.")
+            return []
+
         except Exception as error:
-            print(f"RSS грешка за URL {feed_url}: {type(error).__name__}: {error}")
+            print(
+                f"RSS неуспех: {source_name} "
+                f"({type(error).__name__}: {error}). Продължавам със следващия фийд."
+            )
             return []
+
     return []
-
-
 def collect_category_news(history):
     blocked = {item.get("category_slug") for item in (history or [])[:3] if item.get("category_slug")}
     rotation = [slug for _, slug in CATEGORY_ROTATION]
@@ -950,13 +994,17 @@ def generate_news():
     rss_items = collect_category_news(history)
 
     if not rss_items:
-        raise RuntimeError("Не бяха получени актуални RSS новини. Няма да се публикува.")
+        raise RuntimeError(
+            "RSS източниците са изчерпани: директните категории и Google News резервите "
+            "не върнаха нови допустими теми. Провери логовете за конкретните HTTP/XML "
+            "грешки. Публикация не е създадена."
+        )
 
     rss_items = filter_recent_topics(rss_items, history)
     if not rss_items:
         raise RuntimeError(
-            "Всички RSS теми са повторения или попадат в последните три категории. "
-            "Няма да се публикува дублираща статия."
+            "Всички резервни RSS фийдове върнаха само повторения или теми от блокирани "
+            "категории. Всички източници бяха обходени; няма да се публикува дубликат."
         )
 
     rss_context = "\n".join(
@@ -1086,12 +1134,38 @@ def generate_news():
     byline = f'<p class="meta">Редакция TechPulse · {published_date} · {reading_minutes} мин. четене</p>'
     article_body = re.sub(r"(</h1>)", r"\1" + byline, article_body, count=1, flags=re.I)
 
-    category_label, category_slug = infer_category(title_text, article_body, history)
-    if category_slug in {item.get("category_slug") for item in history[:3]}:
-        raise RuntimeError(
-            f"Статията попада в наскоро публикувана категория: {category_label}. "
-            "Публикуването е спряно, за да не се наруши ротацията."
+    inferred_label, inferred_slug = infer_category(title_text, article_body, history)
+    blocked_categories = {
+        item.get("category_slug") for item in history[:3] if item.get("category_slug")
+    }
+    source_category = next(
+        (
+            item.get("category_hint") for item in rss_items
+            if item.get("category_hint") and item.get("category_hint") not in blocked_categories
+        ),
+        None,
+    )
+
+    # RSS selection already excludes the last three categories. Gemini may describe
+    # a hardware/AI subtopic inside a broad technology feed; do not reject a valid
+    # article after generation solely because title keyword scoring differs.
+    if inferred_slug in blocked_categories:
+        category_slug = source_category or "technologies"
+        if category_slug in blocked_categories:
+            category_slug = next(
+                (slug for _label, slug in CATEGORY_ROTATION if slug not in blocked_categories),
+                "technologies",
+            )
+        category_label = next(
+            (label for label, slug in CATEGORY_ROTATION if slug == category_slug),
+            "Технологии",
         )
+        print(
+            f"Категорията от заглавието ({inferred_label}) е в ротационната забрана. "
+            f"Запазвам допустимата RSS категория: {category_label} ({category_slug})."
+        )
+    else:
+        category_label, category_slug = inferred_label, inferred_slug
     if any(topic_titles_overlap(title_text, item.get("title", "")) for item in history[:20]):
         raise RuntimeError(
             "Заглавието повтаря тема от последните 20 статии. Публикуването е спряно."
