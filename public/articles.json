@@ -1,5 +1,18 @@
 [
   {
+    "title": "Neutrino-2 и компресията на AI модели: Технически анализ на постижението и неговите ограничения",
+    "time": "2026-12-26",
+    "category": "Хардуер",
+    "category_slug": "hardware",
+    "url": "/articles/neutrino-2-i-kompresiyata-na-ai-modeli-tehnicheski-analiz-na-postizhenieto-i-negovite-ogranicheniya.html",
+    "img": "https://thumb.wikimedia.org/wikipedia/commons/thumb/9/92/Dust_Hardware_of_a_Desktop_Computer.jpg/1280px-Dust_Hardware_of_a_Desktop_Computer.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "image_source": "wikimedia_commons",
+    "image_query": "artificial intelligence data center",
+    "source_title": "AI startup crams 26.4B reasoning model into 4.8GB file for fanless MacBook Air and 8GB Nvidia GPUs — Neutrino-2 hits 102 tokens per second, but early testers report endless loops",
+    "source_url": "https://www.tomshardware.com/tech-industry/artificial-intelligence/ai-startup-crams-26-4b-reasoning-model-into-4-8gb-file-for-fanless-macbook-air-and-8gb-nvidia-gpus-neutrino-2-hits-102-tokens-per-second-but-early-testers-report-endless-loops",
+    "sources": []
+  },
+  {
     "title": "Поетични агенти и архитектурни парадокси: Анализ на поведението на автономните софтуерни системи",
     "time": "2026-12-25",
     "category": "AI",
