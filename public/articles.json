@@ -1,5 +1,18 @@
 [
   {
+    "title": "Нов софтуер обединява квантови и класически изчислителни задачи в общ работен процес",
+    "time": "2026-12-28",
+    "category": "Квантови технологии",
+    "category_slug": "quantum",
+    "url": "/articles/nov-softuer-obedinyava-kvantovi-i-klasicheski-izchislitelni-zadachi-v-obsht-raboten-protses.html",
+    "img": "https://images.unsplash.com/photo-1581092921461-eab62e97a780?fm=jpg&fit=crop&w=1200&h=675&q=82",
+    "image_source": "unsplash_fallback",
+    "image_query": "quantum computer laboratory",
+    "source_title": "New software schedules quantum and classical computing tasks in a single workflow",
+    "source_url": "https://techxplore.com/news/2026-12-software-quantum-classical-tasks-workflow.html",
+    "sources": []
+  },
+  {
     "title": "Yoto Mini (4-то поколение): Технологичен анализ на аудио плейъра за деца без екран",
     "time": "2026-12-27",
     "category": "Технологии",
