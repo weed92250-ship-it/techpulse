@@ -1,5 +1,18 @@
 [
   {
+    "title": "Софтуерен тул отключва ядра на RTX 2070 в бюджетна GTX 1650 чрез модифициран TU106 силиций",
+    "time": "2026-12-31",
+    "category": "Хардуер",
+    "category_slug": "hardware",
+    "url": "/articles/softueren-tul-otklyuchva-yadra-na-rtx-2070-v-byudzhetna-gtx-1650-chrez-modifitsiran-tu106-silitsiy.html",
+    "img": "https://thumb.wikimedia.org/wikipedia/commons/thumb/f/fc/AMD3101E.jpg/1280px-AMD3101E.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail",
+    "image_source": "wikimedia_commons",
+    "image_query": "semiconductor microchip wafer",
+    "source_title": "Budget GTX 1650 unlocked to full RTX 2070 core count via USB tool — salvaged TU106 GPU hits up to 3.5X the performance in Cyberpunk 2077 with DLSS, 1.4X without",
+    "source_url": "https://www.tomshardware.com/pc-components/gpus/gtx-1650-owner-unlocks-full-rtx-2070-core-count-from-salvaged-tu106-silicon-on-budget-card-software-tool-takes-card-from-896-to-2-304-cuda-cores-and-wakes-up-dormant-tensor-cores",
+    "sources": []
+  },
+  {
     "title": "Вътрешните оценки на Meta разкриват същинските технологични и финансови граници на изкуствения интелект",
     "time": "2026-12-30",
     "category": "AI",
@@ -18,8 +31,8 @@
     "category": "Бъдещи технологии",
     "category_slug": "future",
     "url": "/articles/avtonomniyat-izkustven-intelekt-v-simulatsiya-pecheli-globalna-nagrada-za-inovatsii-sled-30-000-testa.html",
-    "img": "https://upload.wikimedia.org/wikipedia/commons/d/d7/Bristol_robotics_laboratory_%282871380648%29.jpg?utm_source=commons.wikimedia.org&utm_campaign=imageinfo&utm_content=thumbnail_unscaled",
-    "image_source": "wikimedia_commons",
+    "img": "https://images.unsplash.com/photo-1635070041078-e363dbe005cb?auto=format&fit=crop&w=1200&h=675&q=82",
+    "image_source": "unsplash_fallback",
     "image_query": "humanoid robotics laboratory",
     "source_title": "After 30,000 simulated drives, self-driving AI wins Innovation Prize in global challenge",
     "source_url": "https://techxplore.com/news/2026-12-simulated-ai-prize-global.html",
